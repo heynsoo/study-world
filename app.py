@@ -1,82 +1,27 @@
 import streamlit as st
 import random
-
-import sqlite3
+import psycopg
+import re
 import hashlib
 import secrets
+from question_bank import QUESTION_BANK
 from datetime import date, timedelta
 
-DB_PATH = "study_world.db"
 
 def db_connect():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            username TEXT PRIMARY KEY,
-            salt TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            points INTEGER NOT NULL DEFAULT 0,
-            xp INTEGER NOT NULL DEFAULT 0,
-            answered INTEGER NOT NULL DEFAULT 0,
-            correct INTEGER NOT NULL DEFAULT 0,
-            character TEXT NOT NULL DEFAULT '🐻',
-            character_name TEXT NOT NULL DEFAULT '공부 곰돌이',
-            owned TEXT NOT NULL DEFAULT '',
-            equipped TEXT
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS attendance (
-            username TEXT NOT NULL,
-            attendance_date TEXT NOT NULL,
-            PRIMARY KEY (username, attendance_date),
-            FOREIGN KEY (username) REFERENCES users(username)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS friend_requests (
-            sender TEXT NOT NULL,
-            receiver TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (sender, receiver)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS friendships (
-            user_a TEXT NOT NULL,
-            user_b TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (user_a, user_b)
-        )
-    """)
-    # 4차 업데이트: 업적, 연속 출석 보상, 친구 채팅
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS achievements (
-            username TEXT NOT NULL,
-            achievement_id TEXT NOT NULL,
-            unlocked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (username, achievement_id)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS streak_rewards (
-            username TEXT NOT NULL,
-            reward_date TEXT NOT NULL,
-            streak_days INTEGER NOT NULL,
-            PRIMARY KEY (username, reward_date)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS chat_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sender TEXT NOT NULL,
-            receiver TEXT NOT NULL,
-            message TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    conn.commit()
-    return conn
+    """Supabase PostgreSQL connection."""
+    return psycopg.connect(st.secrets["DATABASE_URL"])
+
+
+def db_execute(conn, sql, params=()):
+    """Adapt this app's SQLite-style placeholders to PostgreSQL."""
+    ignore_insert = "INSERT OR IGNORE INTO" in sql.upper()
+    if ignore_insert:
+        sql = re.sub(r"INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", sql, flags=re.IGNORECASE)
+        sql = sql.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+    sql = sql.replace("?", "%s")
+    return conn.execute(sql, params)
+
 
 def password_digest(password, salt):
     return hashlib.pbkdf2_hmac(
@@ -88,20 +33,20 @@ def create_account(username, password):
     salt = secrets.token_hex(16)
     digest = password_digest(password, salt)
     try:
-        conn.execute(
+        db_execute(conn, 
             "INSERT INTO users (username, salt, password_hash) VALUES (?, ?, ?)",
             (username, salt, digest)
         )
         conn.commit()
         return True, "가입이 완료됐어요! 로그인해 주세요."
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
         return False, "이미 사용 중인 닉네임이에요."
     finally:
         conn.close()
 
 def verify_login(username, password):
     conn = db_connect()
-    row = conn.execute(
+    row = db_execute(conn, 
         "SELECT salt, password_hash FROM users WHERE username = ?", (username,)
     ).fetchone()
     conn.close()
@@ -111,7 +56,7 @@ def verify_login(username, password):
 
 def load_profile(username):
     conn = db_connect()
-    row = conn.execute("""
+    row = db_execute(conn, """
         SELECT points, xp, answered, correct, character, character_name, owned, equipped
         FROM users WHERE username = ?
     """, (username,)).fetchone()
@@ -128,7 +73,7 @@ def save_profile():
         return
     owned = "|".join(st.session_state.get("owned", []))
     conn = db_connect()
-    conn.execute("""
+    db_execute(conn, """
         UPDATE users SET points=?, xp=?, answered=?, correct=?, character=?,
         character_name=?, owned=?, equipped=? WHERE username=?
     """, (
@@ -147,12 +92,12 @@ def claim_daily_attendance(username):
     today = date.today().isoformat()
     conn = db_connect()
     try:
-        cur = conn.execute(
+        cur = db_execute(conn, 
             "INSERT OR IGNORE INTO attendance (username, attendance_date) VALUES (?, ?)",
             (username, today)
         )
         if cur.rowcount == 1:
-            conn.execute(
+            db_execute(conn, 
                 "UPDATE users SET points = points + 20, xp = xp + 20 WHERE username = ?",
                 (username,)
             )
@@ -165,7 +110,7 @@ def claim_daily_attendance(username):
 
 def attendance_count(username):
     conn = db_connect()
-    count = conn.execute(
+    count = db_execute(conn, 
         "SELECT COUNT(*) FROM attendance WHERE username = ?", (username,)
     ).fetchone()[0]
     conn.close()
@@ -178,42 +123,42 @@ def send_friend_request(sender, receiver):
     if sender == receiver:
         return False, "자기 자신에게 친구 신청을 보낼 수 없어요."
     conn = db_connect()
-    exists = conn.execute(
+    exists = db_execute(conn, 
         "SELECT 1 FROM users WHERE username = ?", (receiver,)
     ).fetchone()
     if not exists:
         conn.close()
         return False, "해당 닉네임의 계정을 찾을 수 없어요."
     a, b = sorted([sender, receiver])
-    already = conn.execute(
+    already = db_execute(conn, 
         "SELECT 1 FROM friendships WHERE user_a=? AND user_b=?", (a, b)
     ).fetchone()
     if already:
         conn.close()
         return False, "이미 친구인 사용자예요."
-    pending = conn.execute(
+    pending = db_execute(conn, 
         "SELECT 1 FROM friend_requests WHERE sender=? AND receiver=?",
         (sender, receiver)
     ).fetchone()
     if pending:
         conn.close()
         return False, "이미 친구 신청을 보냈어요."
-    reverse = conn.execute(
+    reverse = db_execute(conn, 
         "SELECT 1 FROM friend_requests WHERE sender=? AND receiver=?",
         (receiver, sender)
     ).fetchone()
     if reverse:
-        conn.execute(
+        db_execute(conn, 
             "DELETE FROM friend_requests WHERE sender=? AND receiver=?",
             (receiver, sender)
         )
-        conn.execute(
+        db_execute(conn, 
             "INSERT OR IGNORE INTO friendships (user_a, user_b) VALUES (?, ?)", (a, b)
         )
         conn.commit()
         conn.close()
         return True, "서로 친구 신청을 보내서 친구가 되었어요!"
-    conn.execute(
+    db_execute(conn, 
         "INSERT INTO friend_requests (sender, receiver) VALUES (?, ?)",
         (sender, receiver)
     )
@@ -223,7 +168,7 @@ def send_friend_request(sender, receiver):
 
 def get_friend_requests(username):
     conn = db_connect()
-    rows = conn.execute(
+    rows = db_execute(conn, 
         "SELECT sender FROM friend_requests WHERE receiver=? ORDER BY created_at",
         (username,)
     ).fetchall()
@@ -232,20 +177,20 @@ def get_friend_requests(username):
 
 def respond_friend_request(username, sender, accept):
     conn = db_connect()
-    exists = conn.execute(
+    exists = db_execute(conn, 
         "SELECT 1 FROM friend_requests WHERE sender=? AND receiver=?",
         (sender, username)
     ).fetchone()
     if not exists:
         conn.close()
         return False
-    conn.execute(
+    db_execute(conn, 
         "DELETE FROM friend_requests WHERE sender=? AND receiver=?",
         (sender, username)
     )
     if accept:
         a, b = sorted([username, sender])
-        conn.execute(
+        db_execute(conn, 
             "INSERT OR IGNORE INTO friendships (user_a, user_b) VALUES (?, ?)", (a, b)
         )
     conn.commit()
@@ -254,7 +199,7 @@ def respond_friend_request(username, sender, accept):
 
 def get_friends(username):
     conn = db_connect()
-    rows = conn.execute("""
+    rows = db_execute(conn, """
         SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END AS friend
         FROM friendships WHERE user_a=? OR user_b=?
         ORDER BY friend
@@ -265,7 +210,7 @@ def get_friends(username):
 def remove_friend(username, friend):
     a, b = sorted([username, friend])
     conn = db_connect()
-    conn.execute(
+    db_execute(conn, 
         "DELETE FROM friendships WHERE user_a=? AND user_b=?", (a, b)
     )
     conn.commit()
@@ -276,7 +221,7 @@ def get_friend_leaderboard(username):
     names = [username] + friends
     conn = db_connect()
     placeholders = ",".join("?" for _ in names)
-    rows = conn.execute(f"""
+    rows = db_execute(conn, f"""
         SELECT username, xp, correct, points FROM users
         WHERE username IN ({placeholders})
         ORDER BY xp DESC, correct DESC
@@ -295,7 +240,7 @@ ACHIEVEMENTS = {
 
 def get_attendance_streak(username):
     conn = db_connect()
-    rows = conn.execute(
+    rows = db_execute(conn, 
         "SELECT attendance_date FROM attendance WHERE username=? ORDER BY attendance_date DESC",
         (username,)
     ).fetchall()
@@ -318,12 +263,12 @@ def claim_streak_bonus(username):
     today = date.today().isoformat()
     bonus = 30 if streak == 3 else 100
     conn = db_connect()
-    cur = conn.execute(
+    cur = db_execute(conn, 
         "INSERT OR IGNORE INTO streak_rewards (username, reward_date, streak_days) VALUES (?, ?, ?)",
         (username, today, streak)
     )
     if cur.rowcount == 1:
-        conn.execute("UPDATE users SET points=points+?, xp=xp+? WHERE username=?", (bonus, bonus, username))
+        db_execute(conn, "UPDATE users SET points=points+?, xp=xp+? WHERE username=?", (bonus, bonus, username))
         conn.commit()
         conn.close()
         return (streak, bonus)
@@ -332,7 +277,7 @@ def claim_streak_bonus(username):
 
 def get_unlocked_achievements(username):
     conn = db_connect()
-    rows = conn.execute("SELECT achievement_id FROM achievements WHERE username=?", (username,)).fetchall()
+    rows = db_execute(conn, "SELECT achievement_id FROM achievements WHERE username=?", (username,)).fetchall()
     conn.close()
     return {row[0] for row in rows}
 
@@ -348,7 +293,7 @@ def update_achievements(username):
     conn = db_connect()
     for aid, info in ACHIEVEMENTS.items():
         if aid not in unlocked and info["check"](profile):
-            cur = conn.execute(
+            cur = db_execute(conn, 
                 "INSERT OR IGNORE INTO achievements (username, achievement_id) VALUES (?, ?)",
                 (username, aid)
             )
@@ -366,13 +311,13 @@ def send_chat_message(sender, receiver, message):
         return False, "메시지는 500자 이내로 입력해 주세요."
     a, b = sorted([sender, receiver])
     conn = db_connect()
-    is_friend = conn.execute(
+    is_friend = db_execute(conn, 
         "SELECT 1 FROM friendships WHERE user_a=? AND user_b=?", (a, b)
     ).fetchone()
     if not is_friend:
         conn.close()
         return False, "친구에게만 메시지를 보낼 수 있어요."
-    conn.execute(
+    db_execute(conn, 
         "INSERT INTO chat_messages (sender, receiver, message) VALUES (?, ?, ?)",
         (sender, receiver, message)
     )
@@ -382,7 +327,7 @@ def send_chat_message(sender, receiver, message):
 
 def get_chat_messages(user_a, user_b, limit=100):
     conn = db_connect()
-    rows = conn.execute("""
+    rows = db_execute(conn, """
         SELECT sender, receiver, message, created_at FROM chat_messages
         WHERE (sender=? AND receiver=?) OR (sender=? AND receiver=?)
         ORDER BY id DESC LIMIT ?
@@ -392,7 +337,7 @@ def get_chat_messages(user_a, user_b, limit=100):
 
 def get_leaderboard():
     conn = db_connect()
-    rows = conn.execute("""
+    rows = db_execute(conn, """
         SELECT username, points, xp, correct
         FROM users
         ORDER BY xp DESC, correct DESC, points DESC
@@ -516,6 +461,73 @@ QUESTIONS = [
     ("고등학교", 3, "수학", "어려움", "함수 f(x)=2x²일 때 f'(x)는?", ["2x", "4x", "x²", "4"], 1, "거듭제곱 미분법에 따라 2x²의 도함수는 4x입니다."),
 ]
 
+
+# 학년·과목별 추가 연습 문제 생성기
+# 아래 문항은 직접 구성한 연습용 예시이며 공식 교과서 문항이 아닙니다.
+_EXTRA_FACTS = {
+    "국어": [
+        ("문장에서 동작이나 상태를 나타내는 말은 무엇인가요?", ["명사", "동사·형용사", "조사", "감탄사"], 1, "동사와 형용사는 용언으로, 움직임이나 상태를 나타냅니다."),
+        ("글을 읽을 때 중심 생각을 찾는 데 가장 도움이 되는 것은?", ["제목과 반복되는 핵심 내용", "글자 색깔", "페이지 수", "글쓴이의 나이"], 0, "제목과 반복되는 내용을 살피면 중심 생각을 파악하기 쉽습니다."),
+        ("자신의 주장을 설득력 있게 전달하려면 무엇이 필요할까요?", ["근거", "큰 목소리만", "긴 문장만", "반복되는 인사"], 0, "주장을 뒷받침하는 타당한 근거가 필요합니다."),
+        ("인물의 마음을 짐작할 때 살펴볼 것은?", ["말과 행동", "책의 두께", "쪽수", "글씨 크기"], 0, "인물의 말과 행동, 상황을 통해 마음을 짐작할 수 있습니다."),
+    ],
+    "영어": [
+        ("'apple'의 뜻은 무엇인가요?", ["바나나", "사과", "포도", "복숭아"], 1, "apple은 사과라는 뜻입니다."),
+        ("빈칸에 알맞은 be동사는? I ___ a student.", ["am", "is", "are", "be"], 0, "주어 I에는 am을 씁니다."),
+        ("'yesterday'가 나타내는 시간은?", ["내일", "오늘", "어제", "매일"], 2, "yesterday는 어제를 뜻합니다."),
+        ("'library'의 뜻은 무엇인가요?", ["도서관", "병원", "운동장", "시장"], 0, "library는 도서관입니다."),
+    ],
+    "과학": [
+        ("식물이 광합성을 할 때 주로 필요한 것은?", ["빛, 물, 이산화탄소", "모래, 소금, 기름", "플라스틱, 물, 흙", "산소만"], 0, "식물은 빛에너지를 이용해 물과 이산화탄소로 양분을 만듭니다."),
+        ("물의 상태가 얼음으로 변하는 현상은?", ["증발", "응결", "응고", "융해"], 2, "액체가 고체로 변하는 것을 응고라고 합니다."),
+        ("지구가 태양 주위를 도는 운동은?", ["자전", "공전", "진동", "회전축 이동"], 1, "지구는 태양 주위를 공전합니다."),
+        ("소리가 전달되려면 무엇이 필요한가요?", ["매질", "진공만", "빛", "그림자"], 0, "소리는 공기·물·고체 같은 매질을 통해 전달됩니다."),
+    ],
+    "사회": [
+        ("민주 사회에서 공동의 일을 결정할 때 중요한 태도는?", ["서로 의견을 듣고 참여하기", "한 사람만 결정하기", "다른 의견 무시하기", "규칙 없애기"], 0, "민주 사회에서는 다양한 의견을 존중하고 참여합니다."),
+        ("지도에서 실제 거리를 줄여 나타낸 비율은?", ["방위", "축척", "기호", "등고선"], 1, "축척은 지도상의 거리와 실제 거리의 비율입니다."),
+        ("물건을 사고파는 활동이 이루어지는 곳을 넓게 이르는 말은?", ["시장", "법원", "박물관", "기상대"], 0, "시장은 재화와 서비스의 거래가 이루어지는 곳입니다."),
+        ("환경을 보호하는 생활 습관은?", ["일회용품 줄이기", "쓰레기 무단 투기", "물을 계속 틀어두기", "전기 낭비"], 0, "자원과 에너지를 아끼는 행동은 환경 보호에 도움이 됩니다."),
+    ],
+    "통합": [
+        ("학교에서 안전하게 생활하는 방법은?", ["복도에서 뛰지 않기", "계단 난간 타기", "친구 밀기", "위험한 장난하기"], 0, "복도와 계단에서는 걷고 주변을 살펴야 합니다."),
+        ("계절이 바뀌면 주변 자연에서 볼 수 있는 변화는?", ["식물과 날씨의 변화", "하루 길이가 항상 같음", "모든 동물이 사라짐", "바다가 없어짐"], 0, "계절에 따라 기온, 낮의 길이, 식물의 모습 등이 달라집니다."),
+        ("우리 동네의 문제를 해결하는 좋은 방법은?", ["주민이 의견을 모아 참여하기", "문제를 숨기기", "시설을 함부로 훼손하기", "서로 책임 미루기"], 0, "주민 참여와 협력은 지역 문제 해결에 도움이 됩니다."),
+        ("가족과 친구 사이에서 필요한 태도는?", ["존중과 배려", "무시", "놀리기", "약속 어기기"], 0, "서로 존중하고 배려하면 건강한 관계를 만들 수 있습니다."),
+    ],
+    "수학": [
+        ("분수 1/2와 크기가 같은 분수는?", ["2/4", "1/3", "2/3", "3/5"], 0, "분자와 분모에 같은 수를 곱하면 크기가 같습니다."),
+        ("직사각형의 넓이를 구하는 방법은?", ["가로 × 세로", "가로 + 세로", "가로 ÷ 세로", "가로 - 세로"], 0, "직사각형의 넓이는 가로와 세로를 곱합니다."),
+        ("x + 5 = 12일 때 x의 값은?", ["5", "6", "7", "8"], 2, "양변에서 5를 빼면 x=7입니다."),
+        ("삼각형의 내각의 합은?", ["90도", "180도", "270도", "360도"], 1, "삼각형의 세 내각의 합은 180도입니다."),
+    ],
+}
+
+def add_extra_questions():
+    existing = {(q[0], q[1], q[2], q[3], q[4]) for q in QUESTIONS}
+    for stage, grades in CURRICULUM.items():
+        for grade, subjects in grades.items():
+            for subject in subjects:
+                bank_subject = subject
+                if subject.startswith("공통"):
+                    bank_subject = subject.replace("공통", "")
+                bank = _EXTRA_FACTS.get(bank_subject, _EXTRA_FACTS.get("통합", []))
+                # 모든 학년·과목 조합에 쉬움/보통/어려움 문제를 각각 제공
+                for difficulty, offset in (("쉬움", 0), ("보통", 1), ("어려움", 2)):
+                    for j in range(2):
+                        fact = bank[(offset * 2 + j) % len(bank)]
+                        prompt, options, answer, explanation = fact
+                        # 문항의 식별성을 위해 학교급·학년별 상황 문구를 붙임
+                        label = f"[{stage} {grade}학년 {subject}] "
+                        question = (stage, grade, subject, difficulty, label + prompt,
+                                    list(options), answer, explanation)
+                        key = (stage, grade, subject, difficulty, question[4])
+                        if key not in existing:
+                            QUESTIONS.append(question)
+                            existing.add(key)
+
+add_extra_questions()
+
 REWARDS = {
     "🎩 모자": {"cost": 50, "emoji": "🎩"},
     "🕶️ 선글라스": {"cost": 80, "emoji": "🕶️"},
@@ -618,7 +630,7 @@ c.metric("📝 푼 문제", f"{st.session_state.answered}개")
 d.metric("🎯 정답", f"{st.session_state.correct}개")
 st.progress((st.session_state.xp % 100) / 100, text=f"다음 레벨까지 {100 - st.session_state.xp % 100} XP")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["📖 문제 풀기", "🎨 캐릭터 꾸미기", "🗺️ 학습 과정", "🏆 랭킹·프로필", "🤝 친구"])
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["📖 문제 풀기", "🎨 캐릭터 꾸미기", "🗺️ 학습 과정", "🏆 랭킹·프로필", "🤝 친구", "📚 제공 문제은행"])
 
 with tab1:
     st.subheader("오늘의 공부")
@@ -640,9 +652,12 @@ with tab1:
             st.caption("문제는 QUESTIONS 목록에 같은 형식으로 추가하면 됩니다.")
         else:
             if st.session_state.last_question_key != qkey or st.session_state.question is None:
-                st.session_state.question = random.choice(pool)
+                previous = st.session_state.get("question")
+                candidates = [item for item in pool if item[4] != (previous[4] if previous else None)]
+                st.session_state.question = random.choice(candidates or pool)
                 st.session_state.feedback = None
                 st.session_state.last_question_key = qkey
+                st.session_state["question_history_" + "_".join(map(str, qkey))] = []
             q = st.session_state.question
             st.markdown(f"### ❓ {q[4]}")
             choice = st.radio("정답을 선택하세요.", q[5], key=f"answer_{st.session_state.answered}_{q[4]}")
@@ -670,9 +685,41 @@ with tab1:
                     st.error(message)
                 st.info("💡 " + q[7])
                 if st.button("다음 문제 ➜", use_container_width=True):
-                    st.session_state.question = random.choice(pool)
-                    st.session_state.feedback = None
-                    st.rerun()
+                    current_text = st.session_state.question[4]
+                    history_key = "question_history_" + "_".join(map(str, qkey))
+                    history = st.session_state.get(history_key, [])
+                    history.append(current_text)
+                    unseen = [item for item in pool if item[4] not in history]
+                    if not unseen:
+                        history = [current_text]
+                        unseen = [item for item in pool if item[4] != current_text]
+                    st.session_state[history_key] = history
+                    if unseen:
+                        st.session_state.question = random.choice(unseen)
+                        st.session_state.feedback = None
+                        st.rerun()
+                    else:
+                        st.warning("이 조합의 모든 문제를 풀었어요. 다른 난이도나 과목을 선택해 주세요.")
+
+with tab6:
+    st.subheader("📚 제공 문제은행")
+    st.caption(f"제공된 문제은행 {len(QUESTION_BANK)}문항 · 학년/과목별로 찾아보고 정답과 해설을 확인할 수 있어요.")
+    stage_names = list(dict.fromkeys(q[0] for q in QUESTION_BANK))
+    selected_stage = st.selectbox("학교급", stage_names, key="bank_stage")
+    stage_rows = [q for q in QUESTION_BANK if q[0] == selected_stage]
+    grade_names = list(dict.fromkeys(q[1] for q in stage_rows))
+    selected_grade = st.selectbox("학년", grade_names, format_func=lambda x: "수능" if x == 0 else f"{x}학년", key="bank_grade")
+    subject_names = list(dict.fromkeys(q[2] for q in stage_rows if q[1] == selected_grade))
+    selected_subject = st.selectbox("과목", subject_names, key="bank_subject")
+    chosen = [q for q in stage_rows if q[1] == selected_grade and q[2] == selected_subject]
+    show_answers = st.toggle("정답과 해설 보기", value=False, key="bank_answers")
+    for number, item in enumerate(chosen, 1):
+        st.markdown(f"**문제 {number}. {item[3]}**")
+        if show_answers:
+            st.success(f"정답: {item[4]}")
+            st.caption("해설: " + item[5])
+        st.divider()
+
 
 with tab2:
     st.subheader("나만의 캐릭터")
