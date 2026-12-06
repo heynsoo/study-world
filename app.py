@@ -4,7 +4,7 @@ import psycopg
 import re
 import hashlib
 import secrets
-from question_bank import QUESTION_BANK
+from question_bank import QUESTION_BANK, STUDY_QUESTIONS
 from datetime import date, timedelta
 
 
@@ -603,7 +603,10 @@ def level_from_xp(xp):
     return xp // 100 + 1
 
 def get_questions(stage, grade, subject, difficulty):
-    return [q for q in QUESTIONS if q[0] == stage and q[1] == grade and q[2] == subject and q[3] == difficulty]
+    # 기존 자체 문항과 사용자가 첨부한 학년별 종합문제집 문항을 함께 제공
+    original = [q for q in QUESTIONS if q[0] == stage and q[1] == grade and q[2] == subject and q[3] == difficulty]
+    imported = [q for q in STUDY_QUESTIONS if q[0] == stage and q[1] == grade and q[2] == subject and q[3] == difficulty]
+    return original + imported
 
 st.title("🎮 스터디 월드")
 st.caption("공부하고, 포인트를 모으고, 나만의 캐릭터를 꾸며 보세요!")
@@ -639,11 +642,15 @@ with tab1:
         stage = st.selectbox("학교급", ["초등학교", "중학교", "고등학교"])
         grade = st.selectbox("학년", list(range(1, 7)) if stage == "초등학교" else [1, 2, 3],
                              format_func=lambda x: f"{x}학년")
-        subjects = list(CURRICULUM[stage][grade].keys())
+        subjects = list(dict.fromkeys(
+            list(CURRICULUM[stage][grade].keys()) +
+            [q[2] for q in STUDY_QUESTIONS if q[0] == stage and q[1] == grade]
+        ))
         subject = st.selectbox("과목", subjects)
         difficulty = st.radio("난이도", ["쉬움", "보통", "어려움"], horizontal=True)
         reward_by_difficulty = {"쉬움": 10, "보통": 20, "어려움": 30}
         st.info(f"정답 보상: **{reward_by_difficulty[difficulty]}P + {reward_by_difficulty[difficulty]}XP**")
+        st.caption("첨부된 초1~고3 전과목 문제집 문항이 학년·과목·난이도에 맞춰 출제됩니다.")
     with right:
         pool = get_questions(stage, grade, subject, difficulty)
         qkey = (stage, grade, subject, difficulty)
